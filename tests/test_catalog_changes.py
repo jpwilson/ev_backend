@@ -155,6 +155,178 @@ def test_summary_and_faq_are_neutral_and_data_backed():
     assert all(r["newer"]["is_estimate"] for r in rows if r.get("newer"))
 
 
+# ---------------------------------------------------------------- coverage (extremes on file for some trims only)
+
+def _model_y_like():
+    """Original: power only for its base trim, 0-60 for two of three; Juniper: power only for Performance."""
+    go = gen(1, "2020", 2020, "discontinued", end=2025, name="Original")
+    gn = gen(2, "2026", 2026, kind="refresh", name="Juniper")
+    vo = [var(1, "standard-range-rwd", "Standard Range RWD", "RWD", order=1, power_hp=280, accel_0_60_s=5.3),
+          var(2, "long-range-awd", "Long Range AWD", "AWD", order=2),
+          var(3, "performance", "Performance AWD", "AWD", order=3, accel_0_60_s=3.5)]
+    vn = [var(11, "standard-rwd", "Standard RWD", "RWD", order=1, accel_0_60_s=6.8),
+          var(12, "premium-awd", "Premium AWD (Long Range AWD)", "AWD", order=2, accel_0_60_s=4.6),
+          var(13, "performance", "Performance", "AWD", order=3, power_hp=460, accel_0_60_s=3.3)]
+    offers = {1: [off(my=2024, rng=260)], 2: [off(my=2024, rng=310)], 3: [off(my=2024, rng=279)],
+              11: [off(my=2026, rng=321)], 12: [off(my=2026, rng=327)], 13: [off(my=2026, rng=306)]}
+    return go, vo, gn, vn, offers
+
+
+def _diff(go, vo, gn, vn, offers, market="US", match=True):
+    so, sn = C.side(go, vo, offers, market), C.side(gn, vn, offers, market)
+    return so, sn, {r["key"]: r for r in C.diff(so, sn, market, match=match)}
+
+
+def test_complete_coverage_compares_as_before():
+    go, vo, gn, vn, offers = _model_y_like()
+    _, _, rows = _diff(go, vo, gn, vn, offers)
+    r = rows["longest_range"]                          # every trim has a US EPA range
+    assert r["coverage"] == {"older": {"on_file": 3, "of": 3}, "newer": {"on_file": 3, "of": 3}}
+    assert r["change"]["status"] == "increased" and r["change"]["delta"] == 17 and "matched_trims" not in r
+    assert r["label"] == "Longest range" and r["older"]["variant"]["slug"] == "long-range-awd"
+    assert C.is_comparable(r)
+
+
+def test_partial_without_matched_pair_is_not_compared():
+    go, vo, gn, vn, offers = _model_y_like()
+    so, sn, rows = _diff(go, vo, gn, vn, offers)
+    r = rows["most_power"]                              # base trim vs performance trim
+    assert r["coverage"] == {"older": {"on_file": 1, "of": 3}, "newer": {"on_file": 1, "of": 3}}
+    ch = r["change"]
+    assert ch["status"] == "partial_data" and ch["delta"] is None and ch["unit"] is None
+    assert ch["extreme"] == "highest" and not C.is_comparable(r)
+    assert r["older"]["value"] == 280 and r["newer"]["value"] == 460          # both values still shown
+    labels = ("Original", "Juniper")
+    assert C.partial_reason(r, labels) == ("On file for 1 of 3 trims of the Original and 1 of 3 trims of the "
+                                           "Juniper, so the highest is not compared.")
+    t = C.row_text(r, labels, "US")
+    assert t.startswith("Most power: the highest on file is 280 hp (Standard Range RWD) in the Original and "
+                        "460 hp (Performance) in the Juniper. On file for 1 of 3"), t
+    allrows = list(rows.values())
+    s = " ".join(C.summary("Tesla Model Y", go, gn, "refresh", allrows, "US", labels))
+    f = " ".join(x["q"] + " " + x["a"] for x in C.faq("Tesla Model Y", allrows, "US", labels,
+                                                     (C.model_years(so), C.model_years(sn))))
+    assert "hp" not in s and "hp" not in f and "power" not in s
+    assert r not in C.top_changes(allrows, 9)
+    assert C.comparable_facts(allrows) == 2              # range + 0-60 (matched); power not counted
+
+
+def test_partial_with_matched_pair_compares_those_trims():
+    go, vo, gn, vn, offers = _model_y_like()
+    so, sn, rows = _diff(go, vo, gn, vn, offers)
+    r = rows["quickest_0_60"]                           # Original 2 of 3; extremes are both Performance
+    assert r["coverage"]["older"] == {"on_file": 2, "of": 3} and r["coverage"]["newer"] == {"on_file": 3, "of": 3}
+    assert r["change"]["status"] == "decreased" and r["change"]["delta"] == -0.2 and C.is_comparable(r)
+    assert r["matched_trims"]["match"] == "slug" and r["matched_trims"]["name"] == "Performance AWD / Performance"
+    assert r["label"] == "Quickest 0–60 mph (Performance AWD / Performance)"
+    labels = ("Original", "Juniper")
+    assert C.row_text(r, labels, "US") == ("Quickest 0–60 mph (Performance AWD / Performance): 3.5 s in the "
+                                           "Original vs 3.3 s in the Juniper, 0.2 s quicker.")
+    assert C._went(r) == "the 0–60 mph time of the Performance AWD / Performance went from 3.5 s to 3.3 s"
+    # same rows on a model-vs-model page (no matched trims): not compared
+    _, _, rows = _diff(go, vo, gn, vn, offers, match=False)
+    assert rows["quickest_0_60"]["change"]["status"] == "partial_data"
+    assert rows["longest_range"]["change"]["status"] == "increased"    # complete coverage still compares
+    # a shared name reads once; an alias names both
+    assert C.matched_trim_name(vo[1], vn[1]) == "Premium AWD [Long Range AWD]"
+    assert C.matched_trim_name(var(5, "p", "Performance"), var(6, "p", "performance")) == "performance"
+
+
+def test_partial_ties_any_matched_pair_among_the_tied_trims():
+    go, gn = gen(1, "2021", 2021, "discontinued"), gen(2, "2024", 2024)
+    # older: two trims tie at 250 kW, only the second has a counterpart; a third trim has no figure
+    vo = [var(1, "lr", "Long Range", order=1, dc_kw=250), var(2, "perf", "Performance", order=2, dc_kw=250),
+          var(3, "sr", "Standard Range", order=3)]
+    vn = [var(11, "base", "Base", order=1, dc_kw=170), var(12, "perf", "Performance", order=2, dc_kw=250),
+          var(13, "max", "Max", order=3, dc_kw=250)]
+    _, _, rows = _diff(go, vo, gn, vn, {})
+    r = rows["fastest_dc"]
+    assert r["change"]["status"] == "unchanged" and r["coverage"]["older"] == {"on_file": 2, "of": 3}
+    assert r["older"]["variant"]["slug"] == "perf" and r["newer"]["variant"]["slug"] == "perf"
+    assert r["label"] == "Fastest DC charging peak (Performance)"
+    # no tied trim is matched: not compared
+    vn[1]["variant_slug"], vn[1]["variant_name"] = "perf-plus", "Performance Plus"
+    _, _, rows = _diff(go, vo, gn, vn, {})
+    assert rows["fastest_dc"]["change"]["status"] == "partial_data"
+    # complete coverage on both sides with a tie: compared as before, first tied trim, no trim in the label
+    vo[2]["dc_kw"] = 150
+    _, _, rows = _diff(go, vo, gn, vn, {})
+    r = rows["fastest_dc"]
+    assert r["change"]["status"] == "unchanged" and "matched_trims" not in r and r["older"]["variant"]["slug"] == "lr"
+
+
+def test_partial_price_counts_trims_offered_in_the_market():
+    go, gn = gen(1, "2021", 2021, "discontinued"), gen(2, "2024", 2024)
+    vo = [var(1, "a", "A"), var(2, "b", "B"), var(3, "eu", "EU only")]
+    vn = [var(11, "c", "C"), var(12, "d", "D")]
+    offers = {1: [off(my=2023, price=40000)], 2: [off(my=2023, rng=300)], 3: [off("EU", None, rng=500, unit="km", cycle="WLTP")],
+              11: [off(my=2026, price=42000)], 12: [off(my=2026, price=50000)]}
+    so, sn, rows = _diff(go, vo, gn, vn, offers)
+    r = rows["entry_price"]                             # B has a US offering without a price; EU-only trim not counted
+    assert r["coverage"] == {"older": {"on_file": 1, "of": 2}, "newer": {"on_file": 2, "of": 2}}
+    assert r["change"]["status"] == "partial_data" and r["change"]["extreme"] == "lowest"
+    labels = ("2021", "2024")
+    assert "lowest on file is $40,000" in C.row_text(r, labels, "US")
+    s = C.summary("X", go, gn, "new_generation", list(rows.values()), "US", labels)
+    assert not any("price" in x for x in s)               # never in the summary, no "No US price" either
+    assert not any("expensive" in f["q"] for f in C.faq("X", list(rows.values()), "US", labels, ({}, {})))
+
+
+def _recent_case(newer_status="current"):
+    """Newer version: three trims run to MY2026/2027; 'old' was last offered for MY2024 (no price, longest range)."""
+    go, gn = gen(1, "2017", 2017, "discontinued", end=2023), gen(2, "2024", 2024, newer_status)
+    vo = [var(1, "a", "A"), var(2, "b", "B")]
+    vn = [var(11, "std", "Standard", order=1), var(12, "lr", "Long Range", order=2),
+          var(13, "perf", "Performance", order=3), var(14, "old", "RWD", order=4)]
+    offers = {1: [off(my=2019, price=35000, rng=220)], 2: [off(my=2021, price=45000, rng=322)],
+              11: [off(my=2026, price=36990, rng=321), off(my=2027, price=38380, rng=321)],
+              12: [off(my=2025, rng=340), off(my=2026, price=42490, rng=363)],
+              13: [off(my=2027, price=54990, rng=303)],
+              14: [off(my=2024, rng=400)]}
+    return go, vo, gn, vn, offers
+
+
+def test_recent_model_years_scope_for_a_version_on_sale():
+    go, vo, gn, vn, offers = _recent_case()
+    so, sn, rows = _diff(go, vo, gn, vn, offers)
+    assert C.recent_model_years(sn, "US") == {2026, 2027}
+    # in scope: trims with an offering in MY2026 or MY2027 (Long Range also has MY2025: still in)
+    assert [v["variant_slug"] for v in C.market_trims(sn, "US")] == ["std", "lr", "perf"]
+    # out of scope: 'old' (MY2024 only) neither blocks the price row nor gives the longest range
+    p, r = rows["entry_price"], rows["longest_range"]
+    assert p["coverage"]["newer"] == {"on_file": 3, "of": 3} and p["change"]["status"] == "increased"
+    assert r["coverage"]["newer"] == {"on_file": 3, "of": 3} and r["newer"]["value"] == 363
+    assert r["newer"]["variant"]["slug"] == "lr" and r["change"]["delta"] == 41
+    # spec rows are not market-scoped: unaffected
+    assert C._row_trims(sn, "spec", "US") == sn["scope"] and len(sn["scope"]) == 4
+    rows_page = list(rows.values())
+    assert C.recent_note_applies((so, sn), rows_page)
+    assert C.RECENT_NOTE == "Prices and ranges for a version on sale use the trims offered in its two most recent model years."
+
+
+def test_recent_scope_no_model_years_and_discontinued_unaffected():
+    # offerings without a model year (EU/CN style) always count
+    go, gn = gen(1, "2020", 2020, "discontinued"), gen(2, "2024", 2024)
+    vo, vn = [var(1, "a", "A")], [var(11, "x", "X"), var(12, "y", "Y")]
+    offers = {1: [off("EU", None, rng=400, unit="km", cycle="WLTP")],
+              11: [off("EU", None, rng=500, unit="km", cycle="WLTP")], 12: [off("EU", None, rng=520, unit="km", cycle="WLTP")]}
+    so, sn, rows = _diff(go, vo, gn, vn, offers, "EU")
+    assert C.recent_model_years(sn, "EU") == set()
+    assert [v["variant_slug"] for v in C.market_trims(sn, "EU")] == ["x", "y"]
+    assert rows["longest_range"]["newer"]["value"] == 520 and rows["longest_range"]["coverage"]["newer"]["of"] == 2
+    # a discontinued (or upcoming) version keeps every trim it offered in the market
+    for status in ("discontinued", "upcoming"):
+        go, vo, gn, vn, offers = _recent_case(status)
+        so, sn, rows = _diff(go, vo, gn, vn, offers)
+        assert [v["variant_slug"] for v in C.market_trims(sn, "US")] == ["std", "lr", "perf", "old"]
+        assert rows["longest_range"]["newer"]["value"] == 400 and rows["longest_range"]["newer"]["variant"]["slug"] == "old"
+        assert rows["entry_price"]["change"]["status"] == "partial_data"       # 'old' has no price: 3 of 4
+    # the older (discontinued) side is never narrowed either
+    go, vo, gn, vn, offers = _recent_case()
+    so, _, _ = _diff(go, vo, gn, vn, offers)
+    assert [v["variant_slug"] for v in C.market_trims(so, "US")] == ["a", "b"]
+
+
 def test_validator_rejects_changes_like_generation_slugs():
     def doc(slug):
         return {"make": {"slug": "x", "name": "X", "status": "active", "sources": []},
@@ -175,8 +347,31 @@ def _sitemap_changes(env):
     return set(re.findall(r"<loc>https://www\.evlineup\.org(/make/[^<]+/changes/[^<]+)</loc>", body))
 
 
-def _check_page(env, path):
-    r = env.get("/catalog/changes/" + path[len("/make/"):].replace("/changes/", "/").replace("-vs-", "/"))
+def _all_index_items(env):
+    return [i for flag in ("true", "false") for i in env.get("/catalog/changes?indexable=" + flag).json()["items"]]
+
+
+def _complete(cov):
+    return cov["on_file"] == cov["of"]
+
+
+def _check_coverage(row, trim_ok=True):
+    """A compared extreme row has full coverage on both sides, or (versions of one model) names its matched trims."""
+    st, cov = row["change"]["status"], row.get("coverage")
+    if row["kind"] != "number":
+        return
+    assert cov and set(cov) == {"older", "newer"}, row
+    if st in C.COMPARED:
+        assert (_complete(cov["older"]) and _complete(cov["newer"])) or (trim_ok and row.get("matched_trims")), row
+    if st == "partial_data":
+        assert row["change"]["delta"] is None and row["change"]["reason"].startswith("On file for "), row
+        assert not (_complete(cov["older"]) and _complete(cov["newer"])) and "matched_trims" not in row, row
+        assert row["older"]["value"] is not None and row["newer"]["value"] is not None, row
+
+
+def _check_page(env, path, market=None):
+    url = "/catalog/changes/" + path[len("/make/"):].replace("/changes/", "/").replace("-vs-", "/")
+    r = env.get(url + ("?market=" + market if market else ""))
     assert r.status_code == 200, path
     d = r.json()
     assert d["path"] == path
@@ -199,6 +394,8 @@ def _check_page(env, path):
         if st == "not_comparable":
             assert row["change"]["delta"] is None and row["change"]["reason"]
         assert not BANNED.search(clean(row["text"])), row["text"]
+    for row in d["rows"]:
+        _check_coverage(row)
     for s in d["summary"] + [f["q"] + " " + f["a"] for f in d["faq"]]:
         assert not BANNED.search(clean(s)), s
     if not d["indexable"]:
@@ -232,6 +429,9 @@ def test_real_changes_every_pair_and_sitemap(real_db):
             total += 1
             d = _check_page(env, ch["path"])
             assert d["indexable"] == ch["indexable"]
+            for mk in d["markets"]:          # every market, not just the default one
+                if mk != d["market"]:
+                    _check_page(env, ch["path"], mk)
             if ch["indexable"]:
                 indexable.add(ch["path"])
         gens = [g for g in tree["generations"] if g["status"] != "cancelled"]
@@ -240,6 +440,28 @@ def test_real_changes_every_pair_and_sitemap(real_db):
             assert env.get("/catalog/changes/%s/%s/%s" % (k, gens[-1]["slug"], gens[0]["slug"])).status_code == 404
     print("pairs:", total, "indexable:", len(indexable))
     assert sm == indexable
+    for item in _all_index_items(env):                # top rows are compared rows only
+        assert all(t["status"] in C.COMPARED for t in item["top_rows"]), item["path"]
+
+
+def test_real_model_y_partial_power_and_matched_0_60(real_db):
+    r = real_db["env"].get("/catalog/changes/tesla/model-y/2020/2026")
+    if r.status_code == 404:   # tesla.json not loaded in this checkout
+        return
+    d = r.json()
+    rows = {x["key"]: x for x in d["rows"]}
+    power = rows["most_power"]
+    assert power["change"]["status"] == "partial_data" and power["change"]["delta"] is None
+    assert not (_complete(power["coverage"]["older"]) and _complete(power["coverage"]["newer"]))
+    acc = rows["quickest_0_60"]
+    assert acc["change"]["status"] in C.COMPARED and acc["matched_trims"]
+    assert acc["older"]["variant"]["slug"] == acc["newer"]["variant"]["slug"] == "performance"
+    assert "Performance" in acc["label"] and acc["text"].startswith(acc["label"])
+    text = " ".join(d["summary"] + [f["a"] for f in d["faq"]])
+    assert "power output" not in text and " hp" not in text, text
+    item = next(i for i in _all_index_items(real_db["env"]) if i["path"] == d["path"])
+    assert "most_power" not in [t["key"] for t in item["top_rows"]]
+    assert " hp" not in " ".join(item["summary"])
 
 
 def test_real_model3_alias_matching(real_db):

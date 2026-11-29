@@ -32,7 +32,7 @@ long arrays are cut to one or two items. Nothing else is changed.
 | Not migrated yet | Every `/catalog/*` route returns **503** `{"detail": "Catalog tables are not available yet (migration catalog_02_hierarchy has not been applied)."}` with `Cache-Control: no-store`, `Retry-After: 300`. Treat 503 as "fall back to the legacy page", never as 404. |
 | Errors | 404 `{"detail": "..."}` for unknown make/model/variant/best key/resolve key, for a generation pair that is not adjacent, and for a comparison of a model with itself; 400 for a bad `kind` or a `market` the pair (or model, for alternatives) has no offerings in. |
 | Indexable | Comparison pages and lists carry `indexable`. Render every page, but when `indexable` is false add `<meta name="robots" content="noindex">`, keep it out of links and the sitemap (the API's link lists already contain only indexable pages). |
-| Whole-catalog endpoints | `/catalog/compare*`, `/catalog/lists`, `/catalog/best/*`, `.../alternatives` and the sitemap read one in-memory snapshot of the whole catalog per process, rebuilt when the data changes (key: newest change + row count of every catalog table). |
+| Whole-catalog endpoints | `/catalog/compare*`, `/catalog/changes` (the index), `/catalog/price-changes`, `/catalog/lists`, `/catalog/best/*`, `.../alternatives` and the sitemap read one in-memory snapshot of the whole catalog per process, rebuilt when the data changes (key: newest change + row count of every catalog table). |
 
 ## Endpoints
 
@@ -45,6 +45,8 @@ long arrays are cut to one or two items. Nothing else is changed.
 | `GET /catalog/models/{make}/{model}` | Model page: full tree |
 | `GET /catalog/variants/{make}/{model}/{generation}/{variant}` | Variant page |
 | `GET /catalog/changes/{make}/{model}/{older}/{newer}?market=` | Version-change page: what changed between two adjacent generations |
+| `GET /catalog/changes?market=&limit=&indexable=` | Index of version-change pages, newest first (Magazine lead stories) |
+| `GET /catalog/price-changes?market=&direction=&limit=` | List-price cuts (or rises) between consecutive model years of the same trim |
 | `GET /catalog/models/{make}/{model}/alternatives?market=` | Model-page links: similar cars, indexable comparisons, lists the model is ranked in |
 | `GET /catalog/compare/{a}/{b}?market=` | Model vs model comparison page (either order, legacy slugs accepted) |
 | `GET /catalog/compare-pairs?model=&indexable=` | Every selected comparison pair (the `/compare` hub, links, sitemap) |
@@ -344,6 +346,9 @@ market (`market` param, else the first of US, EU, UK, CN, CA, JP, KR, AU, IN tha
 range in that market's main cycle (EPA for US/CA, WLTP for EU/UK/AU, CLTC for CN, ...), `quickest_0_60` /
 `quickest_0_100` = lowest time. Each names the `variant` it came from. `image` is the default generation's
 primary verified image or `null`. `years.end` is `null` while any generation is open-ended.
+`seats` = distinct seat counts of the default generation's non-cancelled trims, ascending (`[5, 7]`); `[]` when
+no trim has a seat count on file (27 of the 81 US on-sale consumer models on 2026-11-29). Treat `[]` as unknown,
+never as "matches". Also on the cards of `/catalog/makes/{slug}`.
 
 ```json
 {
@@ -402,7 +407,8 @@ primary verified image or `null`. `years.end` is `null` while any generation is 
       "max_range": null,
       "quickest_0_60": null,
       "quickest_0_100": null,
-      "variant_count": 1
+      "variant_count": 1,
+      "seats": []
     }
   ]
 }
@@ -989,10 +995,36 @@ Computed in `services/catalog_changes.py` from the same data as the model tree; 
     ("Not on file for the ..."; never "new"); `changed` for sets (with `added`, `removed`); `info` for
     `model_years`. `change.basis_unknown: true` on a battery row whose two values both have no stated basis:
     the delta is shown with `reason` "The source doesn't say whether these are gross or usable." and the row
-    is not counted as comparable.
+    is not counted as comparable. `partial_data`: see "Coverage" below.
   - Comparability groups: price = (market, currency, price_basis), range = (market, unit, cycle), battery =
     battery_basis. Per trim the newest model year with a value in the chosen group is used; price is `price`,
     else `launch_price` (`price_kind: "launch"`). Values are never converted.
+  - **Coverage** (every `number` row): `coverage: {"older": {"on_file": n, "of": m}, "newer": {...}}`. `of` =
+    the trims the row considers on that side (price and range: the trims with an offering in the market shown;
+    spec rows: the trims in scope, i.e. sold in that market or with no offering anywhere). Prices and ranges for
+    a version on sale use the trims offered in its two most recent model years: for a `current` version a trim
+    counts for price and range only with an offering in that market in one of the two most recent model years on
+    file for the version there, or an offering without a model year; its value comes only from such trims (a trim
+    last offered for MY2024 while the others run to MY2027 neither blocks nor sets the row). Discontinued and
+    upcoming versions keep every trim. The page then adds that sentence to `notes`. Matched-trim rows in
+    `trims.matched` are not narrowed. `on_file` = those with
+    the figure in the row's comparability group. Each number row reports the extreme across trims (lowest price,
+    longest range, largest battery, most power, quickest times, highest top speed, fastest DC peak), and two
+    extremes from unrelated trims are not a like-for-like comparison, so:
+    1. coverage complete on both sides → compared as described above;
+    2. incomplete on either side, but the two extremes come from trims that are matched to each other (same
+       matcher as `trims.matched`; with ties, any matched pair among the trims holding the extreme value) →
+       compared between those two trims. The row then carries `matched_trims: {older, newer, match, name}` and its
+       `label` names them: `Quickest 0–60 mph (Performance AWD / Performance)` (`name` is the shared name, the name
+       that carries the other as its bracketed alias, or `older / newer`). In `text` and `summary` the trim is
+       named once ("the 0–60 mph time of the Performance went from 3.5 s to 3.3 s").
+    3. otherwise `status: "partial_data"`: both values still shown (each side's `variant` names its trim),
+       `change.extreme` = `highest | lowest`, no `delta`, `reason` like "On file for 1 of 6 trims of the
+       Original, so the highest is not compared.", text "Most power: the highest on file is 280 hp (Standard
+       Range RWD) in the Original and 460 hp (Performance) in the Juniper. On file for ...". A `partial_data` row
+       never counts toward comparable facts (so not toward `indexable`) and never appears in `summary`, `faq`, or
+       `top_rows` of `GET /catalog/changes`. Show it without a highlight or change arrow.
+    Set rows (connector, drivetrains, seats) and `trims.matched[].rows` (one trim per side) are unaffected.
   - Upcoming newer generation or an offering with `is_estimate` → `is_estimate: true` ("manufacturer estimate").
   - `qualifier` = what holds for both sides (`US, MSRP excluding destination`, `US, EPA`, `gross`); `text` =
     the full templated sentence for the row.
@@ -1009,7 +1041,9 @@ Computed in `services/catalog_changes.py` from the same data as the model tree; 
   expensive (price comparable); which model years are which (markets where both have model years on file);
   charges faster (DC peak comparable). Put them on the page visibly if they go into FAQPage JSON-LD.
 - **`notes[]`:** footer lines: "List prices are as published, not adjusted for inflation." whenever a price
-  row exists, and the estimate note when any value is an estimate.
+  row exists, the estimate note when any value is an estimate, and "Prices and ranges for a version on sale use
+  the trims offered in its two most recent model years." when a price or range row exists and a version is on
+  sale.
 - **`sources[]`:** both generations' and their trims' sources, de-duplicated. `updated_at` = newest change of
   the two generations and their variants.
 
@@ -1022,9 +1056,9 @@ one source; image and description arrays shortened):
   "key": "tesla/model-3/changes/2017-vs-2024",
   "indexable": true,
   "quality": {
-    "comparable_facts": 5,
+    "comparable_facts": 4,
     "default_market": "US",
-    "default_market_comparable_facts": 5,
+    "default_market_comparable_facts": 4,
     "min_for_indexing": 3
   },
   "make": {
@@ -1149,7 +1183,7 @@ one source; image and description arrays shortened):
   ],
   "summary": [
     "Tesla Model 3 Highland (2024–present) is a refresh of the Original (2017–2023).",
-    "Largest changes on file in the US: the quickest 0–60 mph time went from 3.1 s to 2.9 s; the entry price (MSRP excluding destination) went from $35,000 (2019 model year, launch price) to $36,990 (2026 model year); and the longest EPA range went from 358 mi to 363 mi."
+    "Largest changes on file in the US: the 0–60 mph time of the Performance AWD / Performance went from 3.1 s to 2.9 s; the longest EPA range went from 358 mi to 363 mi; and the top speed of the Performance AWD / Performance went from 162 mph to 163 mph."
   ],
   "rows": [
     {
@@ -1189,17 +1223,19 @@ one source; image and description arrays shortened):
         }
       },
       "change": {
-        "status": "increased",
-        "delta": 1990,
-        "unit": "USD",
-        "reason": null
+        "status": "partial_data",
+        "delta": null,
+        "unit": null,
+        "reason": "On file for 1 of 7 trims of the Original, so the lowest is not compared.",
+        "extreme": "lowest"
       },
+      "coverage": {"older": {"on_file": 1, "of": 7}, "newer": {"on_file": 4, "of": 4}},
       "qualifier": "US, MSRP excluding destination",
-      "text": "Entry price (US, MSRP excluding destination): $35,000 (Standard Range RWD, 2019 model year, launch price) in the Original vs $36,990 (Standard RWD, 2026 model year) in the Highland, $1,990 higher."
+      "text": "Entry price (US, MSRP excluding destination): the lowest on file is $35,000 (Standard Range RWD, 2019 model year, launch price) in the Original and $36,990 (Standard RWD, 2026 model year) in the Highland. On file for 1 of 7 trims of the Original, so the lowest is not compared."
     },
     {
       "key": "largest_battery",
-      "label": "Largest battery",
+      "label": "Largest battery (Premium AWD [Long Range AWD])",
       "kind": "number",
       "older": {
         "value": 82.0,
@@ -1227,10 +1263,10 @@ one source; image and description arrays shortened):
         "basis": null,
         "is_estimate": false,
         "variant": {
-          "id": 558,
-          "slug": "premium-rwd",
-          "name": "Premium RWD (Long Range RWD)",
-          "path": "/make/tesla/model-3/2024/premium-rwd"
+          "id": 559,
+          "slug": "premium-awd",
+          "name": "Premium AWD (Long Range AWD)",
+          "path": "/make/tesla/model-3/2024/premium-awd"
         }
       },
       "change": {
@@ -1240,8 +1276,15 @@ one source; image and description arrays shortened):
         "reason": "The source doesn't say whether these are gross or usable.",
         "basis_unknown": true
       },
+      "coverage": {"older": {"on_file": 3, "of": 7}, "newer": {"on_file": 3, "of": 5}},
+      "matched_trims": {
+        "older": {"id": 24, "slug": "long-range-awd", "name": "Long Range AWD", "path": "/make/tesla/model-3/2017/long-range-awd"},
+        "newer": {"id": 559, "slug": "premium-awd", "name": "Premium AWD (Long Range AWD)", "path": "/make/tesla/model-3/2024/premium-awd"},
+        "match": "alias",
+        "name": "Premium AWD [Long Range AWD]"
+      },
       "qualifier": "",
-      "text": "Largest battery: 82 kWh (Long Range AWD) in the Original vs 78.1 kWh (Premium RWD [Long Range RWD]) in the Highland, 3.9 kWh smaller. The source doesn't say whether these are gross or usable."
+      "text": "Largest battery (Premium AWD [Long Range AWD]): 82 kWh in the Original vs 78.1 kWh in the Highland, 3.9 kWh smaller. The source doesn't say whether these are gross or usable."
     },
     {
       "key": "connector",
@@ -1422,7 +1465,8 @@ one source; image and description arrays shortened):
     }
   ],
   "notes": [
-    "List prices are as published, not adjusted for inflation."
+    "List prices are as published, not adjusted for inflation.",
+    "Prices and ranges for a version on sale use the trims offered in its two most recent model years."
   ],
   "sources": [
     {
@@ -1447,6 +1491,123 @@ have `list_incl_vat` EUR prices, so the price is compared:
  "change": {"status": "decreased", "delta": -2000, "unit": "EUR", "reason": null},
  "qualifier": "EU, list price including VAT",
  "text": "Entry price (EU, list price including VAT): €46,990 (Standard Range RWD) in the First generation vs €44,990 (Standard Range RWD) in the Facelift, €2,000 lower."}
+```
+
+### `GET /catalog/changes?market=&limit=&indexable=`
+
+Index of version-change pages (one item per adjacent generation pair), for the Magazine's lead stories and hubs.
+Whole-catalog, memoised. Not the same route as the page above: the page needs all four path segments
+(`/catalog/changes/tesla/model-3` alone is a 404).
+
+| Param | Meaning |
+|---|---|
+| `indexable` | `true` (default): indexable pairs only, exactly the `/changes/` URLs in the sitemap. `false`: the others. |
+| `market` | Keep pairs whose **default** market (the one the page shows by default) is this one. 400 for an unknown market. |
+| `limit` | 1–500; `count` is the total before the limit. |
+
+Order: the newer version's `start_year` descending, then `comparable_facts` descending, then `path`.
+Every item is built from the same data as the page's default market: `summary` is the page's `summary`;
+`top_rows` are the page's largest comparable changes (at most 3, by relative change), topped up with comparable
+rows whose `status` is `unchanged` when fewer than 3 changed. `status` is numeric (`decreased` on a 0–60 time
+means quicker): use `text` for the wording. `label` is the plain label, `qualifier` the market/basis/cycle
+(`"US, EPA"`). `newer.image` follows the image rule (that generation's own photo or `null`).
+Counts on 2026-11-29: 199 pairs, 92 indexable, 27 indexable with default market US (108 / 35 before the
+coverage rule; "Most power" on this Model Y pair was 280 hp → 460 hp, a base trim against a Performance).
+`top_rows` never include a `partial_data` row; a row compared between matched trims names them in `label`.
+
+```json
+{
+  "market": "US", "indexable": true, "count": 27,
+  "items": [
+    {
+      "path": "/make/tesla/model-y/changes/2020-vs-2026", "indexable": true,
+      "make": {"slug": "tesla", "name": "Tesla", "path": "/make/tesla", "status": "active", "brand_status": "active", "status_date": null},
+      "model": {"slug": "tesla-model-y", "name": "Model Y", "path": "/make/tesla/model-y", "status": "current"},
+      "display_name": "Tesla Model Y", "relation": "refresh",
+      "older": {"slug": "2020", "name": "Original", "years_text": "2020–2025", "start_year": 2020},
+      "newer": {"slug": "2026", "name": "Juniper", "years_text": "2026–present", "start_year": 2026, "status": "current",
+                "image": {"url": "/pub_assets/car_images/catalog/tesla-model-y-2026.jpg", "source": "press", "alt": "Tesla Model Y (Juniper, 2026), front three-quarter view", "...": "..."},
+                "description": "Refresh with full-width light bars, new interior with rear screen and ventilated seats, ..."},
+      "market": "US", "comparable_facts": 4,
+      "top_rows": [
+        {"key": "quickest_0_60", "label": "Quickest 0–60 mph (Performance AWD / Performance)", "qualifier": "", "status": "decreased",
+         "older": {"value": 3.5, "unit": "s", "model_year": null, "variant": {"id": 3, "slug": "performance", "name": "Performance AWD", "path": "/make/tesla/model-y/2020/performance"}},
+         "newer": {"value": 3.3, "unit": "s", "model_year": null, "variant": {"id": 203, "slug": "performance", "name": "Performance", "path": "/make/tesla/model-y/2026/performance"}},
+         "delta": -0.2, "unit": "s",
+         "text": "Quickest 0–60 mph (Performance AWD / Performance): 3.5 s in the Original vs 3.3 s in the Juniper, 0.2 s quicker."},
+        {"key": "longest_range", "label": "Longest range", "qualifier": "US, EPA", "status": "increased",
+         "older": {"value": 337, "unit": "mi", "model_year": 2025, "variant": {"name": "Long Range RWD", "...": "..."}},
+         "newer": {"value": 355, "unit": "mi", "model_year": 2027, "variant": {"name": "Premium RWD (Long Range RWD)", "...": "..."}},
+         "delta": 18, "unit": "mi",
+         "text": "Longest range (US, EPA): 337 mi (Long Range RWD, 2025 model year) in the Original vs 355 mi (Premium RWD [Long Range RWD], 2027 model year) in the Juniper, 18 mi longer."},
+        {"key": "top_speed", "label": "Highest top speed (Performance AWD / Performance)", "qualifier": "", "status": "unchanged",
+         "...": "...", "delta": 0, "unit": "mph",
+         "text": "Highest top speed (Performance AWD / Performance): 155 mph in both the Original and the Juniper."}
+      ],
+      "summary": [
+        "Tesla Model Y Juniper (2026–present) is a refresh of the Original (2020–2025).",
+        "Largest changes on file in the US: the 0–60 mph time of the Performance AWD / Performance went from 3.5 s to 3.3 s and the longest EPA range went from 337 mi to 355 mi.",
+        "No US price is on file for the Original."
+      ],
+      "updated_at": "2026-11-11T14:22:53.159647-06:00"
+    }
+  ]
+}
+```
+
+### `GET /catalog/price-changes?market=&direction=&limit=`
+
+List-price changes between consecutive model years of the same trim (`services/catalog_prices.py`).
+`market` default `US` (400 if unknown), `direction` `down` (default, cuts) or `up` (rises) (400 otherwise),
+`limit` 1–100, default 25 (`count` is the total before the limit). Whole-catalog, memoised.
+
+Rule (also in `rule`): models on sale in the market; non-cancelled versions; trims of any status. Per trim, only
+its offerings in the market with a model year and a current price that is not a manufacturer estimate (never
+`launch_price`), oldest first. Consecutive entries are compared only with the same currency **and** the same
+`price_basis`; a pair whose basis or currency changed is skipped, nothing is converted (Tesla Model 3 MY2026
+excluding destination vs MY2027 including: skipped). The most recent such pair per trim is kept; then, in the asked
+direction, one item per model (largest percentage; ties by amount, then default version first, then trim order);
+ranked by percentage. A trim whose most recent pair went the other way is not listed (a price that was cut and
+then raised again is a rise, not a cut).
+
+`variant.status` / `still_sold` (`status == "current"`): label `still_sold: false` as "no longer sold".
+`generation.is_default: false` means the trim belongs to an earlier version of a car still on sale.
+`model.image` is that version's photo, else the default version's. `label` is the car + trim as one name
+(`"Lexus RZ 300e FWD"`, the model name is not repeated). `percent` is rounded to 0.1 and signed, `amount` signed.
+`skipped_basis_change` / `skipped_currency_change` count trims left out because every recent pair changed
+basis/currency. Show `notes`.
+
+US on 2026-11-29: 9 cuts (5 of them trims no longer sold), 11 rises, 7 trims skipped for a basis change
+(Tesla Model 3 x4, Rivian R1S and R1T Dual Large, Hyundai Ioniq 5 N).
+
+```json
+{
+  "market": "US", "direction": "down",
+  "rule": "US list-price cuts between consecutive priced model years of the same trim, for cars on sale in the US: same currency and same price basis only, no manufacturer estimates, no launch prices. The most recent such pair per trim; one trim per model (the largest percentage change); ranked by percentage.",
+  "count": 9, "skipped_basis_change": 7, "skipped_currency_change": 0,
+  "notes": [
+    "List prices are as published, not adjusted for inflation.",
+    "Each price is compared only with the same trim's price for its previous priced model year, in the same currency and on the same price basis. Trims whose price basis changed between those model years (for example from excluding to including the destination charge) are left out.",
+    "Model years with no published price are skipped, so some pairs are more than one model year apart."
+  ],
+  "items": [
+    {
+      "rank": 1,
+      "model": {"key": "lexus/rz", "slug": "lexus-rz", "name": "RZ", "display_name": "Lexus RZ", "path": "/make/lexus/rz",
+                "make": {"slug": "lexus", "name": "Lexus", "path": "/make/lexus"},
+                "image": {"url": "https://upload.wikimedia.org/wikipedia/commons/8/81/Lexus_RZ_300e_%28XEBM10%29_IMG_6622.jpg", "credit": "Alexander Migl", "license": "CC BY-SA 4.0", "alt": "Lexus RZ (Original, 2022), front three-quarter view", "...": "..."}},
+      "generation": {"slug": "2023", "name": "Original", "path": "/make/lexus/rz/2023", "status": "discontinued", "is_default": false},
+      "variant": {"id": 1777, "slug": "rz-300e", "name": "RZ 300e FWD", "path": "/make/lexus/rz/2023/rz-300e", "status": "discontinued"},
+      "label": "Lexus RZ 300e FWD",
+      "older": {"model_year": 2024, "price": 55150},
+      "newer": {"model_year": 2025, "price": 43975},
+      "currency": "USD", "basis": "msrp_incl_destination", "basis_text": "US MSRP including destination",
+      "change": {"amount": -11175, "percent": -20.3},
+      "still_sold": false,
+      "text": "Lexus RZ 300e FWD: $55,150 (2024 model year) to $43,975 (2025 model year), $11,175 lower (20.3%); US MSRP including destination. This trim is no longer sold."
+    }
+  ]
+}
 ```
 
 ### `GET /catalog/resolve?kind=&key=`
@@ -1490,6 +1651,12 @@ URL or of any link. 404 for an unknown model or the same model twice; 400 for a 
   not_comparable | missing_a | missing_b` for numbers (`delta` = b minus a, in `unit`), `equal | different` for
   sets (`only_a`/`only_b` list the differences), `info` for model years. `compare.basis_unknown`: a battery
   row where neither side states gross/usable (delta shown with the caveat, not counted as comparable).
+  Number rows carry `coverage: {"a": {"on_file", "of"}, "b": {...}}` (same meaning as on the version-change
+  page; prices and ranges for a version on sale use the trims offered in its two most recent model years, and
+  the page then adds that sentence to `notes`). Two models' trims are never matched, so a number row is compared only when its figure is on file for
+  every trim considered on both sides; otherwise `compare.status` is `partial_data`: both values shown with their
+  trims, `compare.extreme` `highest | lowest`, `reason` "On file for 1 of 3 trims of the BMW i4, so the lowest
+  is not compared.", no delta, no highlight, not counted toward `comparable_facts`, never in `summary` or `faq`.
   `highlight` (`a`/`b`/`null`) only on comparable rows with a clear direction: lower entry price, longer range,
   higher DC peak, quicker 0–60 / 0–100. `qualifier` is what holds for both sides (`US, MSRP excluding destination`).
   `text` is the row as one sentence.
@@ -1514,7 +1681,7 @@ URL or of any link. 404 for an unknown model or the same model twice; 400 for a 
   "path": "/compare/tesla-model-3-vs-tesla-model-y",
   "key": "tesla-model-3-vs-tesla-model-y",
   "indexable": true,
-  "quality": {"default_market": "US", "comparable_facts": 6, "has_price": true, "has_range": true, "source": "same_make", "reason": "6 comparable figures in the US data", "min_for_indexing": 3, "comparable_facts_shown": 6},
+  "quality": {"default_market": "US", "comparable_facts": 3, "has_price": true, "has_range": true, "source": "same_make", "reason": "3 comparable figures in the US data", "min_for_indexing": 3, "comparable_facts_shown": 3},
   "relation": {"kind": "same_make", "newer": null},
   "a": {"name": "Tesla Model 3", "make": {"slug": "tesla", "name": "Tesla", "path": "/make/tesla", "status": "active", "brand_status": "active", "status_date": null}, "model": {"slug": "tesla-model-3", "name": "Model 3", "path": "/make/tesla/model-3", "status": "current", "body_style": "sedan", "years": {"start": 2017, "end": null}, "official_url": "https://www.tesla.com/model3"}, "generation": {"slug": "2024", "name": "Highland", "path": "/make/tesla/model-3/2024", "years": "2024–present", "status": "current", "image": {"url": "/pub_assets/car_images/tes_m3_std_range.png", "...": "..."}, "description": "..."}, "market_status": "current", "on_sale_in": ["US"]},
   "b": {"name": "Tesla Model Y", "...": "same shape as a"},
@@ -1523,19 +1690,22 @@ URL or of any link. 404 for an unknown model or the same model twice; 400 for a 
   "summary": [
     "Both are Tesla models: the Tesla Model 3 is a sedan and the Tesla Model Y is an SUV.",
     "Both are on sale in the US.",
-    "Figures on file for the US, Tesla Model 3 vs Tesla Model Y: entry price $36,990 vs $39,990 (MSRP excluding destination); longest EPA range 363 mi vs 355 mi; fastest DC charging peak 250 kW vs 250 kW."
+    "Figures on file for the US, Tesla Model 3 vs Tesla Model Y: entry price $36,990 vs $39,990 (MSRP excluding destination); longest EPA range 363 mi vs 355 mi; quickest 0–60 mph 2.9 s vs 3.3 s."
   ],
   "rows": [
-    {"key": "entry_price", "label": "Entry price", "kind": "number", "qualifier": "US, MSRP excluding destination", "a": {"value": 36990, "unit": "USD", "cycle": null, "market": "US", "model_year": 2026, "price_kind": "price", "basis": "msrp_excl_destination", "is_estimate": false, "variant": {"slug": "standard-rwd", "name": "Standard RWD", "...": "..."}}, "b": {"value": 39990, "unit": "USD", "cycle": null, "market": "US", "model_year": 2026, "price_kind": "price", "basis": "msrp_excl_destination", "is_estimate": false, "variant": {"slug": "standard-rwd", "name": "Standard RWD", "...": "..."}}, "compare": {"status": "b_higher", "delta": 3000, "unit": "USD", "reason": null}, "highlight": "a", "text": "Entry price (US, MSRP excluding destination): $36,990 (Standard RWD, 2026 model year) for the Tesla Model 3 vs $39,990 (Standard RWD, 2026 model year) for the Tesla Model Y, $3,000 higher for the Tesla Model Y."},
+    {"key": "entry_price", "label": "Entry price", "kind": "number", "qualifier": "US, MSRP excluding destination", "a": {"value": 36990, "unit": "USD", "cycle": null, "market": "US", "model_year": 2026, "price_kind": "price", "basis": "msrp_excl_destination", "is_estimate": false, "variant": {"slug": "standard-rwd", "name": "Standard RWD", "...": "..."}}, "b": {"value": 39990, "unit": "USD", "cycle": null, "market": "US", "model_year": 2026, "price_kind": "price", "basis": "msrp_excl_destination", "is_estimate": false, "variant": {"slug": "standard-rwd", "name": "Standard RWD", "...": "..."}}, "compare": {"status": "b_higher", "delta": 3000, "unit": "USD", "reason": null}, "coverage": {"a": {"on_file": 4, "of": 4}, "b": {"on_file": 5, "of": 5}}, "highlight": "a", "text": "Entry price (US, MSRP excluding destination): $36,990 (Standard RWD, 2026 model year) for the Tesla Model 3 vs $39,990 (Standard RWD, 2026 model year) for the Tesla Model Y, $3,000 higher for the Tesla Model Y."},
     {"key": "longest_range", "label": "Longest range", "kind": "number", "qualifier": "US, EPA", "a": {"value": 363, "unit": "mi", "cycle": "EPA", "market": "US", "model_year": 2027, "price_kind": null, "basis": null, "is_estimate": false, "variant": {"slug": "premium-rwd", "name": "Premium RWD (Long Range RWD)", "...": "..."}}, "b": {"value": 355, "unit": "mi", "cycle": "EPA", "market": "US", "model_year": 2027, "price_kind": null, "basis": null, "is_estimate": false, "variant": {"slug": "premium-rwd", "name": "Premium RWD (Long Range RWD)", "...": "..."}}, "compare": {"status": "a_higher", "delta": -8, "unit": "mi", "reason": null}, "highlight": "a", "text": "Longest range (US, EPA): 363 mi (Premium RWD [Long Range RWD], 2027 model year) for the Tesla Model 3 vs 355 mi (Premium RWD [Long Range RWD], 2027 model year) for the Tesla Model Y, 8 mi shorter for the Tesla Model Y."},
     {"key": "quickest_0_60", "compare": {"status": "b_higher", "delta": 0.4, "unit": "s", "reason": null}, "highlight": "a", "text": "Quickest 0–60 mph: 2.9 s (Performance) for the Tesla Model 3 vs 3.3 s (Performance) for the Tesla Model Y, 0.4 s slower for the Tesla Model Y.", "...": "..."},
-    {"key": "fastest_dc", "compare": {"status": "equal", "delta": 0, "unit": "kW", "reason": null}, "highlight": null, "text": "Fastest DC charging peak: 250 kW for both the Tesla Model 3 (Premium RWD [Long Range RWD]) and the Tesla Model Y (Premium RWD [Long Range RWD]).", "...": "..."},
+    {"key": "fastest_dc", "compare": {"status": "partial_data", "delta": null, "unit": null, "reason": "On file for 3 of 5 trims of the Tesla Model 3 and 3 of 5 trims of the Tesla Model Y, so the highest is not compared.", "extreme": "highest"}, "coverage": {"a": {"on_file": 3, "of": 5}, "b": {"on_file": 3, "of": 5}}, "highlight": null, "text": "Fastest DC charging peak: the highest on file is 250 kW (Premium RWD [Long Range RWD]) for the Tesla Model 3 and 250 kW (Premium RWD [Long Range RWD]) for the Tesla Model Y. On file for 3 of 5 trims of the Tesla Model 3 and 3 of 5 trims of the Tesla Model Y, so the highest is not compared.", "...": "..."},
     {"key": "connector", "compare": {"status": "equal", "delta": null, "unit": null, "reason": null}, "highlight": null, "text": "Charging connector (US): NACS for both.", "...": "..."}
   ],
   "faq": [
-    {"q": "Which is cheaper, the Tesla Model 3 or the Tesla Model Y?", "a": "The Tesla Model 3 has the lower entry price on file in the US: $36,990 (Standard RWD, 2026 model year) vs $39,990 (Standard RWD, 2026 model year) for the Tesla Model Y, both MSRP excluding destination. List prices are as published, not adjusted for inflation. Destination charges are extra."}
+    {"q": "Which is cheaper, the Tesla Model 3 or the Tesla Model Y?", "a": "The Tesla Model 3 has the lower entry price on file in the US: $36,990 (Standard RWD, 2026 model year) vs $39,990 (Standard RWD, 2026 model year) for the Tesla Model Y, both MSRP excluding destination. List prices are as published, not adjusted for inflation. Destination charges are extra."},
+    {"q": "Which has more range, the Tesla Model 3 or the Tesla Model Y?", "a": "The Tesla Model 3 has the longer EPA range on file in the US: 363 mi (Premium RWD [Long Range RWD], 2027 model year) vs 355 mi (Premium RWD [Long Range RWD], 2027 model year) for the Tesla Model Y. Ranges are rated EPA figures as published; ..."},
+    {"q": "Which is quicker from 0 to 60 mph, the Tesla Model 3 or the Tesla Model Y?", "a": "The Tesla Model 3 has the quicker published 0–60 mph time: 2.9 s (Performance) vs 3.3 s (Performance) for the Tesla Model Y."},
+    {"q": "Where are the Tesla Model 3 and the Tesla Model Y on sale?", "a": "In our data, both are on sale in the US."}
   ],
-  "more": {"a": [{"path": "/compare/bmw-i4-vs-tesla-model-3", "key": "bmw-i4-vs-tesla-model-3", "name": "BMW i4 vs Tesla Model 3", "other": {"slug": "bmw-i4", "name": "BMW i4", "path": "/make/bmw/i4"}}], "b": ["..."]},
+  "more": {"a": [{"path": "/compare/bmw-i4-vs-tesla-model-3", "key": "bmw-i4-vs-tesla-model-3", "name": "BMW i4 vs Tesla Model 3", "other": {"slug": "bmw-i4", "name": "BMW i4", "path": "/make/bmw/i4"}}, "..."], "b": ["..."]},
   "lists": [
     {"key": "cheapest-evs", "title": "Cheapest Electric Cars", "path": "/best/cheapest-evs", "market": "US", "count": 12, "a_rank": 11, "b_rank": null},
     {"key": "longest-range-evs", "title": "Longest Range Electric Cars", "path": "/best/longest-range-evs", "market": "US", "count": 12, "a_rank": 12, "b_rank": null}
@@ -1544,7 +1714,8 @@ URL or of any link. 404 for an unknown model or the same model twice; 400 for a 
     "List prices are as published, not adjusted for inflation.",
     "Prices marked \"excluding destination\" cost more than shown: the destination charge is extra.",
     "DC charging figures are the peak power as published, not a charging time.",
-    "Each model is represented by the trims of its current version on sale; prices, ranges and connectors are those on file for the US."
+    "Each model is represented by the trims of its current version on sale; prices, ranges and connectors are those on file for the US.",
+    "Prices and ranges for a version on sale use the trims offered in its two most recent model years."
   ],
   "sources": [
     {"url": "https://en.wikipedia.org/wiki/Tesla_Model_3", "name": "Wikipedia: Tesla Model 3", "fields": ["years"]},
@@ -1584,8 +1755,10 @@ Constants at the top of `services/catalog_compare.py`. Sources in priority order
 Generated pairs need both models on sale (current), not commercial, brand not defunct, default version not
 cancelled. A selected pair is **indexable** when, in its default market, it has at least 3 comparable numeric
 rows and both sides show a price and a range, and it is among the first `MAX_INDEXED_PAIRS = 300` pairs (in the
-order above) that pass. Real data (2026-11-12): 507 selected (pinned 10, twin 43, successor 21, same make 108,
-rival 325), 300 indexable (10, 18, 8, 79, 185); 104 pass the rule but fall beyond the cap (all rivals).
+order above) that pass. A `partial_data` row (a figure on file for only some trims) is not a comparable row.
+Real data (2026-11-29): 507 selected (pinned 10, twin 43, successor 21, same make 108, rival 325), 300 indexable
+(10, 16, 5, 62, 207); 26 pass the rule but fall beyond the cap (all rivals). Before the coverage rule: 300
+indexable (10, 18, 8, 79, 185), 104 beyond the cap.
 
 ### `GET /catalog/compare-pairs?model=&indexable=`
 
@@ -1598,10 +1771,10 @@ same-make pair was chosen in. `by_source` counts the whole index (not the filter
   "count": 6,
   "cap": 300,
   "indexed": 300,
-  "by_source": {"pinned": {"selected": 10, "indexable": 10}, "twin": {"selected": 43, "indexable": 18}, "successor": {"selected": 21, "indexable": 8}, "same_make": {"selected": 108, "indexable": 79}, "rival": {"selected": 325, "indexable": 185}},
+  "by_source": {"pinned": {"selected": 10, "indexable": 10}, "twin": {"selected": 43, "indexable": 16}, "successor": {"selected": 21, "indexable": 5}, "same_make": {"selected": 108, "indexable": 62}, "rival": {"selected": 325, "indexable": 207}},
   "pairs": [
-    {"path": "/compare/bmw-i4-vs-tesla-model-3", "key": "bmw-i4-vs-tesla-model-3", "name": "BMW i4 vs Tesla Model 3", "a": {"slug": "bmw-i4", "name": "BMW i4", "path": "/make/bmw/i4", "make": {"slug": "bmw", "name": "BMW"}}, "b": {"slug": "tesla-model-3", "name": "Tesla Model 3", "path": "/make/tesla/model-3", "make": {"slug": "tesla", "name": "Tesla"}}, "source": "pinned", "market": "US", "selected_market": null, "comparable_facts": 5, "indexable": true, "reason": "pinned pair"},
-    {"path": "/compare/hyundai-ioniq-6-vs-tesla-model-3", "key": "hyundai-ioniq-6-vs-tesla-model-3", "name": "Hyundai Ioniq 6 vs Tesla Model 3", "a": {"slug": "hyundai-ioniq-6", "name": "Hyundai Ioniq 6", "path": "/make/hyundai/ioniq-6", "make": {"slug": "hyundai", "name": "Hyundai"}}, "b": {"slug": "tesla-model-3", "name": "Tesla Model 3", "path": "/make/tesla/model-3", "make": {"slug": "tesla", "name": "Tesla"}}, "source": "pinned", "market": "US", "selected_market": null, "comparable_facts": 1, "indexable": true, "reason": "pinned pair"},
+    {"path": "/compare/bmw-i4-vs-tesla-model-3", "key": "bmw-i4-vs-tesla-model-3", "name": "BMW i4 vs Tesla Model 3", "a": {"slug": "bmw-i4", "name": "BMW i4", "path": "/make/bmw/i4", "make": {"slug": "bmw", "name": "BMW"}}, "b": {"slug": "tesla-model-3", "name": "Tesla Model 3", "path": "/make/tesla/model-3", "make": {"slug": "tesla", "name": "Tesla"}}, "source": "pinned", "market": "US", "selected_market": null, "comparable_facts": 2, "indexable": true, "reason": "pinned pair"},
+    {"path": "/compare/hyundai-ioniq-6-vs-tesla-model-3", "key": "hyundai-ioniq-6-vs-tesla-model-3", "name": "Hyundai Ioniq 6 vs Tesla Model 3", "a": {"slug": "hyundai-ioniq-6", "name": "Hyundai Ioniq 6", "path": "/make/hyundai/ioniq-6", "make": {"slug": "hyundai", "name": "Hyundai"}}, "b": {"slug": "tesla-model-3", "name": "Tesla Model 3", "path": "/make/tesla/model-3", "make": {"slug": "tesla", "name": "Tesla"}}, "source": "pinned", "market": "US", "selected_market": null, "comparable_facts": 0, "indexable": true, "reason": "pinned pair"},
     "..."
   ]
 }

@@ -317,6 +317,11 @@ class Catalog:
                 out[key] = {"value": v[field], "unit": "s", "variant": self.variant_mini(v)}
         return out
 
+    def seats(self, gen_id) -> List[int]:
+        """Distinct seat counts of a generation's non-cancelled trims, ascending ([] when none is on file)."""
+        return sorted({int(v["seats"]) for v in self.variants_by_gen.get(gen_id, [])
+                       if v["_status"] != "cancelled" and v["seats"] is not None})
+
     def model_card(self, m, market: Optional[str] = None) -> dict:
         make = self.makes[m["make_id"]]
         path = self.model_path(m)
@@ -337,6 +342,7 @@ class Catalog:
             "from_price": h["from_price"], "max_range": h["max_range"],
             "quickest_0_60": h["quickest_0_60"], "quickest_0_100": h["quickest_0_100"],
             "variant_count": len(self.variants_by_gen.get(gid, [])) if gid else 0,
+            "seats": self.seats(gid),
         }
         if market:
             mk = self.markets[m["id"]].get(market)
