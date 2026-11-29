@@ -36,7 +36,7 @@ HIGHLIGHT = {"entry_price": "min", "longest_range": "max", "fastest_dc": "max",
              "quickest_0_60": "min", "quickest_0_100": "min"}
 STATUS = {"increased": "b_higher", "decreased": "a_higher", "unchanged": "equal",
           "not_comparable": "not_comparable", "missing_older": "missing_a", "missing_newer": "missing_b",
-          "changed": "different", "info": "info"}
+          "changed": "different", "info": "info", C.PARTIAL: C.PARTIAL}
 SALE_WORDS = {"current": "on sale", "upcoming": "not on sale yet", "discontinued": "no longer on sale",
               "cancelled": "cancelled"}
 SUMMARY_KEYS = ("entry_price", "longest_range", "fastest_dc", "quickest_0_60", "quickest_0_100")
@@ -371,6 +371,10 @@ def row_text(row, names, mk) -> str:
     if st == "not_comparable":
         return "%s: %s for the %s; %s for the %s. Not compared: %s." % (
             head, val(o), A, val(n), B, row["change"]["reason"])
+    if st == C.PARTIAL:
+        txt = "%s: the %s on file is %s for the %s and %s for the %s. %s" % (
+            head, row["change"]["extreme"], val(o), A, val(n), B, C.partial_reason(row, names))
+        return txt + (" " + C.BATTERY_UNKNOWN if row["change"].get("basis_unknown") else "")
     if row["kind"] in ("set", "span", "count"):
         if st == "unchanged":
             return "%s: %s for both." % (head, C.fmt_value(row, o))
@@ -390,7 +394,9 @@ def to_row(row, names, mk) -> dict:
     """catalog_changes row -> compare row (a/b, compare{status...}, highlight, text)."""
     ch = row["change"]
     comp = {"status": STATUS.get(ch["status"], ch["status"]), "delta": ch["delta"], "unit": ch["unit"],
-            "reason": ch["reason"]}
+            "reason": C.partial_reason(row, names) if ch["status"] == C.PARTIAL else ch["reason"]}
+    if ch["status"] == C.PARTIAL:
+        comp["extreme"] = ch["extreme"]
     if ch.get("basis_unknown"):
         comp["basis_unknown"] = True
     if "added" in ch:
@@ -400,9 +406,12 @@ def to_row(row, names, mk) -> dict:
         b_larger = ch["delta"] > 0
         hl = "b" if b_larger == (HIGHLIGHT[row["key"]] == "max") else "a"
     label = "Trims on file (all markets)" if row["key"] == "trims" else row["label"]
-    return {"key": row["key"], "label": label, "kind": row["kind"], "qualifier": C.row_qualifier(row, mk),
-            "a": row["older"], "b": row["newer"], "compare": comp, "highlight": hl,
-            "text": row_text(dict(row, label=label), names, mk)}
+    out = {"key": row["key"], "label": label, "kind": row["kind"], "qualifier": C.row_qualifier(row, mk),
+           "a": row["older"], "b": row["newer"], "compare": comp, "highlight": hl,
+           "text": row_text(dict(row, label=label), names, mk)}
+    if "coverage" in row:
+        out["coverage"] = {"a": row["coverage"]["older"], "b": row["coverage"]["newer"]}
+    return out
 
 
 def _sale_sentence(cat, a, b, names, mk) -> Optional[str]:
@@ -652,6 +661,8 @@ def page(cat, ma, mb, market: Optional[str] = None) -> dict:
     if mk:
         notes.append("Each model is represented by the trims of its current version on sale; prices, ranges and "
                      "connectors are those on file for %s." % C.MARKET_IN.get(mk, mk))
+    if C.recent_note_applies((sa, sb), raw):
+        notes.append(C.RECENT_NOTE)
     path = "/compare/" + k
     return {
         "path": path,

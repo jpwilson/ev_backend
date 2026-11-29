@@ -507,7 +507,7 @@ def build_all(cat) -> Dict[str, dict]:
     out: Dict[str, dict] = {}
     for cfg in LISTS:
         c = compute(cat, cfg)
-        limit = min(cfg["limit"], MAX_LIMIT)
+        limit = default_limit(cfg)
         shown = (c["items"] + c["upcoming"])[:limit]
         out[cfg["key"]] = {"cfg": cfg, "all": c["items"], "upcoming": c["upcoming"], "shown": shown,
                            "ranked": len(c["items"]),
@@ -518,6 +518,14 @@ def build_all(cat) -> Dict[str, dict]:
     if memo is not None:
         memo["lists"] = out
     return out
+
+
+def default_limit(cfg) -> int:
+    """How many cars a list shows. A list defined by a filter ("every EV under $40,000")
+    shows every car that qualifies, up to MAX_LIMIT; a pure ranking shows its top few."""
+    if cfg.get("filters"):
+        return MAX_LIMIT
+    return min(cfg["limit"], MAX_LIMIT)
 
 
 def _slugs(items, n=None) -> List[str]:
@@ -618,7 +626,7 @@ def response(cat, key, limit=None) -> Optional[dict]:
     if d is None:
         return None
     cfg = d["cfg"]
-    n = min(limit or cfg["limit"], MAX_LIMIT)
+    n = min(limit or default_limit(cfg), MAX_LIMIT)
     items = [_finish_item(cfg, it, i) for i, it in enumerate((d["all"] + d["upcoming"])[:n], 1)]
     return {"key": key, "path": path_of(key), "title": cfg["title"], "h1": cfg["h1"], "blurb": cfg["blurb"],
             "market": cfg["market"], "metric": OLD_METRIC[cfg["metric"]], "ranking": cfg["metric"],

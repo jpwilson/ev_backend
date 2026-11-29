@@ -137,6 +137,36 @@ def test_rows_never_compare_across_groups_and_highlight(monkeypatch):
     assert d["more"] == {"a": [], "b": []}                                  # no other indexable pair
 
 
+def test_partial_coverage_rows_are_shown_not_compared(monkeypatch):
+    import routers.seo
+    monkeypatch.setattr(routers.seo, "COMPARE_PAIRS", [])
+    specs = [
+        # 0-60 on file for one of two trims (the base one); DC for both
+        model("acme-a", "acme", "suv", [trim("Base", [off(price=40000, rng=300)], accel_0_60_s=6.0, dc_kw=150),
+                                        trim("Sport", [off(price=50000, rng=280)], dc_kw=150)]),
+        model("bolt-b", "bolt", "suv", [trim("Base", [off(price=42000, rng=310)], accel_0_60_s=4.0, dc_kw=200)]),
+    ]
+    d = _page(build(specs), "acme-a", "bolt-b")
+    rows = {r["key"]: r for r in d["rows"]}
+    r = rows["quickest_0_60"]
+    assert r["compare"]["status"] == "partial_data" and r["compare"]["delta"] is None and r["highlight"] is None
+    assert r["coverage"] == {"a": {"on_file": 1, "of": 2}, "b": {"on_file": 1, "of": 1}}
+    assert r["compare"]["extreme"] == "lowest"
+    assert r["compare"]["reason"] == "On file for 1 of 2 trims of the Acme A, so the lowest is not compared."
+    assert r["text"] == ("Quickest 0–60 mph: the lowest on file is 6 s (Base) for the Acme A and 4 s (Base) for the "
+                         "Bolt B. On file for 1 of 2 trims of the Acme A, so the lowest is not compared.")
+    assert r["a"]["value"] == 6.0 and r["b"]["value"] == 4.0
+    # same-name trims on two models are never matched: no trim-specific comparison on compare pages
+    assert "matched_trims" not in r
+    # complete coverage rows compare as before
+    assert rows["entry_price"]["compare"]["status"] == "b_higher" and rows["entry_price"]["highlight"] == "a"
+    assert rows["fastest_dc"]["compare"]["status"] == "b_higher"
+    assert d["quality"]["comparable_facts"] == 3            # price, range, DC; 0-60 not counted
+    text = " ".join(d["summary"] + [f["q"] + " " + f["a"] for f in d["faq"]])
+    assert "0–60" not in text and "0 to 60" not in text and "quicker" not in text
+    assert not BANNED.search(text)
+
+
 # ---------------------------------------------------------------- API
 
 def test_fixture_compare_endpoints(fixture_db):
@@ -183,6 +213,13 @@ def test_real_every_selected_pair_and_sitemap(real_db):
                     assert r["compare"]["delta"] is None and r["highlight"] is None
                 if r["highlight"]:
                     assert st in ("a_higher", "b_higher")
+                if r["kind"] == "number":   # compared extremes need full coverage: no matched trims across models
+                    cov = r["coverage"]
+                    full = all(cov[s]["on_file"] == cov[s]["of"] for s in ("a", "b"))
+                    if st in ("a_higher", "b_higher", "equal"):
+                        assert full, (p["key"], r)
+                    if st == "partial_data":
+                        assert not full and r["compare"]["delta"] is None and r["highlight"] is None, r
                 _check_text(r["text"], names_in(dm))
             for s in dm["summary"] + [f["q"] + " " + f["a"] for f in dm["faq"]]:
                 _check_text(s, names_in(dm))

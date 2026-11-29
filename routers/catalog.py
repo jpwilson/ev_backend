@@ -201,6 +201,43 @@ async def catalog_variant(make: str, model: str, generation: str, variant: str,
     }
 
 
+def _market_param(market: Optional[str], default: Optional[str] = None) -> Optional[str]:
+    mk = market.strip().upper() if market and market.strip() else default
+    if mk is not None and mk not in svc.MARKETS:
+        raise HTTPException(status_code=400, detail="Market must be one of: %s" % ", ".join(svc.MARKETS))
+    return mk
+
+
+@router.get("/changes")
+@_guard
+async def catalog_changes_index(db: db_dependency, response: Response,
+                                market: Optional[str] = Query(None, description="keep pairs whose default market is this one"),
+                                limit: Optional[int] = Query(None, ge=1, le=500),
+                                indexable: bool = Query(True, description="true (default): indexable pairs only; false: the others")):
+    """Index of version-change pages, newest newer version first (the Magazine's lead stories, hubs)."""
+    import services.catalog_changes as changes
+    mk = _market_param(market)
+    data = changes.index_response(svc.cached_catalog(_conn(db)), mk, limit, indexable)
+    response.headers["Cache-Control"] = CACHE_LIST
+    return data
+
+
+@router.get("/price-changes")
+@_guard
+async def catalog_price_changes(db: db_dependency, response: Response,
+                                market: Optional[str] = Query("US", description="US, CA, EU, UK, CN, JP, KR, IN, AU"),
+                                direction: str = Query("down", description="down (cuts, default) or up (rises)"),
+                                limit: Optional[int] = Query(None, ge=1, le=100, description="default 25")):
+    """List-price changes between consecutive model years of the same trim (rule: services/catalog_prices.py)."""
+    import services.catalog_prices as prices
+    mk = _market_param(market, "US")
+    if direction not in prices.DIRECTIONS:
+        raise HTTPException(status_code=400, detail="direction must be down or up")
+    data = prices.response(svc.cached_catalog(_conn(db)), mk, direction, limit)
+    response.headers["Cache-Control"] = CACHE_LIST
+    return data
+
+
 @router.get("/changes/{make}/{model}/{older}/{newer}")
 @_guard
 async def catalog_changes(make: str, model: str, older: str, newer: str, db: db_dependency, response: Response,

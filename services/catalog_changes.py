@@ -55,7 +55,15 @@ SUMMARY_PHRASE = {"entry_price": "entry price", "longest_range": "longest range"
                   "largest_battery": "largest battery", "most_power": "highest power output",
                   "quickest_0_60": "quickest 0–60 mph time", "quickest_0_100": "quickest 0–100 km/h time",
                   "top_speed": "highest top speed", "fastest_dc": "fastest DC charging peak"}
+# the same for a row compared between one matched pair of trims: "the 0–60 mph time of the Performance went ..."
+TRIM_PHRASE = {"entry_price": "price", "longest_range": "range", "largest_battery": "battery",
+               "most_power": "power output", "quickest_0_60": "0–60 mph time", "quickest_0_100": "0–100 km/h time",
+               "top_speed": "top speed", "fastest_dc": "DC charging peak"}
 COMPARED = ("increased", "decreased", "unchanged")
+RECENT_MODEL_YEARS = 2   # prices and ranges of a version on sale: trims offered in its 2 most recent model years
+RECENT_NOTE = "Prices and ranges for a version on sale use the trims offered in its two most recent model years."
+# an extreme on file for only some trims on either side, not from a matched pair: shown, never compared
+PARTIAL = "partial_data"
 
 
 # ---------------------------------------------------------------- formatting
@@ -294,14 +302,89 @@ def _delta(a, b):
     return int(d) if d.is_integer() else d
 
 
-def compare_number(key, older, newer, market, mini, trim=False) -> Optional[dict]:
+def recent_model_years(side, market) -> set:
+    """The RECENT_MODEL_YEARS most recent model years on file for the side's version in the market."""
+    ys = {o["model_year"] for v in side["live"] for o in _offers_in(side, v, market) if o.get("model_year") is not None}
+    return set(sorted(ys, reverse=True)[:RECENT_MODEL_YEARS])
+
+
+def market_trims(side, market, recent=True) -> List[dict]:
+    """Trims in scope with an offering in the market. For a version on sale (recent=True) only the trims offered
+    in one of its RECENT_MODEL_YEARS most recent model years there, or with an offering without a model year:
+    a trim last offered years ago is not part of the lineup being compared. Other versions keep every trim."""
+    trims = [v for v in side["scope"] if market and _offers_in(side, v, market)]
+    if not recent or side["gen"].get("_status") != "current":
+        return trims
+    ys = recent_model_years(side, market)
+    return [v for v in trims
+            if any(o.get("model_year") is None or o["model_year"] in ys for o in _offers_in(side, v, market))]
+
+
+def _row_trims(side, source, market, trim=False) -> List[dict]:
+    """The trims a row considers on one side (values and coverage): price and range use market_trims(), spec rows
+    every trim in scope. A matched-trim row (trim=True) keeps its one trim."""
+    if source in ("price", "range"):
+        return market_trims(side, market, recent=not trim)
+    return list(side["scope"])
+
+
+def recent_note_applies(sides, rows) -> bool:
+    """True when a price or range row is shown and one of the versions is on sale (market_trims narrows it)."""
+    return any(r["key"] in ("entry_price", "longest_range") for r in rows) and \
+        any(s["gen"].get("_status") == "current" for s in sides)
+
+
+def _coverage(elig, cands) -> dict:
+    """{"on_file": trims with the figure in the row's group, "of": trims the row considers}."""
+    have = {c["variant"]["id"] for c in cands}
+    return {"on_file": sum(1 for v in elig if v["id"] in have), "of": len(elig)}
+
+
+def _complete(cov) -> bool:
+    return cov["on_file"] == cov["of"]
+
+
+def _ties(cands, best) -> list:
+    """Every candidate holding the extreme value, in scope order."""
+    return [c for c in cands if c["value"] == best["value"]] if best else []
+
+
+def _matched_pair(ties_o, ties_n, pairs):
+    """(older cand, newer cand, how) for the first matched pair among the tied trims, or None."""
+    for a in ties_o:
+        for b in ties_n:
+            how = pairs.get((a["variant"]["id"], b["variant"]["id"]))
+            if how:
+                return a, b, how
+    return None
+
+
+def matched_trim_name(a, b) -> str:
+    """Name for a matched pair of trims: the shared name, else the one that names both through its
+    bracketed alias, else 'older / newer' (parentheses written as brackets)."""
+    na, nb = a.get("variant_name") or a.get("variant_slug") or "", b.get("variant_name") or b.get("variant_slug") or ""
+    br = lambda s: s.replace("(", "[").replace(")", "]")  # noqa: E731
+    if _norm(na) == _norm(nb):
+        return br(nb)
+    if _paren(nb) and _paren(nb) == _norm(na):
+        return br(nb)
+    if _paren(na) and _paren(na) == _norm(nb):
+        return br(na)
+    return "%s / %s" % (br(na), br(nb))
+
+
+def compare_number(key, older, newer, market, mini, trim=False, pairs=None) -> Optional[dict]:
     """One numeric row for two sides (each side: gen, variants in scope, offers, upcoming).
-    trim=True: each side's scope is one matched trim (plain labels)."""
+    trim=True: each side's scope is one matched trim (plain labels).
+    pairs: {(older variant id, newer variant id): how} from match_trims, versions of one model only (None on
+    model-vs-model pages). When the figure is on file for only some of the trims on either side, the extremes are
+    compared only if they come from a matched pair of trims; otherwise the row is 'partial_data'."""
     _, label, source, field, agg, unit, _ = NUMBER_ROW[key]
     if trim:
         label = TRIM_LABEL[key]
-    co = _candidates(older, source, field, market, older["scope"])
-    cn = _candidates(newer, source, field, market, newer["scope"])
+    eo, en = _row_trims(older, source, market, trim), _row_trims(newer, source, market, trim)
+    co = _candidates(older, source, field, market, eo)
+    cn = _candidates(newer, source, field, market, en)
     if not co and not cn:
         return None
     shared = [g for g in co if g in cn and _group_ok(source, g)]
@@ -313,8 +396,22 @@ def compare_number(key, older, newer, market, mini, trim=False) -> Optional[dict
     else:
         go = max(co, key=lambda g: _group_rank(source, market, g, [co[g]])) if co else None
         gn = max(cn, key=lambda g: _group_rank(source, market, g, [cn[g]])) if cn else None
-    row["older"] = _side_obj(_pick(co.get(go, []), agg) if go else None, source, unit, older, mini)
-    row["newer"] = _side_obj(_pick(cn.get(gn, []), agg) if gn else None, source, unit, newer, mini)
+    lo, ln = co.get(go, []) if go else [], cn.get(gn, []) if gn else []
+    po, pn = _pick(lo, agg), _pick(ln, agg)
+    row["coverage"] = {"older": _coverage(eo, lo), "newer": _coverage(en, ln)}
+    partial = False
+    if shared and po and pn and not trim and not (_complete(row["coverage"]["older"])
+                                                  and _complete(row["coverage"]["newer"])):
+        hit = _matched_pair(_ties(lo, po), _ties(ln, pn), pairs or {})
+        if hit:
+            po, pn, how = hit
+            row["matched_trims"] = {"older": mini(po["variant"]), "newer": mini(pn["variant"]), "match": how,
+                                    "name": matched_trim_name(po["variant"], pn["variant"])}
+            row["label"] = "%s (%s)" % (label, row["matched_trims"]["name"])
+        else:
+            partial = True
+    row["older"] = _side_obj(po, source, unit, older, mini)
+    row["newer"] = _side_obj(pn, source, unit, newer, mini)
     ch = row["change"]
     if row["older"] is None:
         ch["status"] = "missing_older"
@@ -323,6 +420,11 @@ def compare_number(key, older, newer, market, mini, trim=False) -> Optional[dict
     elif not shared:
         ch["status"] = "not_comparable"
         ch["reason"] = _reason(source, go, gn)
+    elif partial:
+        # reason needs the version / model names: filled in by partial_reason() where those are known
+        ch.update(status=PARTIAL, extreme="highest" if agg == "max" else "lowest")
+        if source == "battery" and go[0] is None:
+            ch["basis_unknown"] = True
     else:
         a, b = row["older"]["value"], row["newer"]["value"]
         d = _delta(a, b)
@@ -332,6 +434,22 @@ def compare_number(key, older, newer, market, mini, trim=False) -> Optional[dict
             ch["basis_unknown"] = True
             ch["reason"] = BATTERY_UNKNOWN
     return row
+
+
+def partial_reason(row, labels) -> str:
+    """'On file for 1 of 6 trims of the Original, so the highest is not compared.'"""
+    bits = []
+    for side_key, name in zip(("older", "newer"), labels):
+        cov = row["coverage"][side_key]
+        if not _complete(cov):
+            bits.append("%d of %d trim%s of the %s" % (cov["on_file"], cov["of"], "" if cov["of"] == 1 else "s", name))
+    return "On file for %s, so the %s is not compared." % (" and ".join(bits), row["change"]["extreme"])
+
+
+def trim_pairs(older: dict, newer: dict) -> Dict[tuple, str]:
+    """{(older id, newer id): how} for the trims match_trims pairs across two versions' live trims."""
+    matched, _, _ = match_trims(older["live"], newer["live"])
+    return {(a["id"], b["id"]): how for a, b, how in matched}
 
 
 def _set_side(values, side) -> Optional[dict]:
@@ -394,13 +512,16 @@ def _default_mini(v):
     return {"id": v.get("id"), "slug": v.get("variant_slug"), "name": v.get("variant_name")}
 
 
-def diff(older: dict, newer: dict, market: Optional[str], mini: Callable = _default_mini) -> List[dict]:
-    """All rows for one market. `older`/`newer` come from side()."""
+def diff(older: dict, newer: dict, market: Optional[str], mini: Callable = _default_mini,
+         match: bool = False) -> List[dict]:
+    """All rows for one market. `older`/`newer` come from side(). match=True (two versions of one model):
+    extremes from partly covered trims may still be compared when they come from matched trims."""
     rows = []
+    pairs = trim_pairs(older, newer) if match else None
     for key in ("entry_price", "longest_range", "largest_battery", "most_power"):
-        rows.append(compare_number(key, older, newer, market, mini))
+        rows.append(compare_number(key, older, newer, market, mini, pairs=pairs))
     for key in ("quickest_0_60", "quickest_0_100", "top_speed", "fastest_dc"):
-        rows.append(compare_number(key, older, newer, market, mini))
+        rows.append(compare_number(key, older, newer, market, mini, pairs=pairs))
 
     def offer_set(s, field):
         if not market:
@@ -451,15 +572,16 @@ def candidate_markets(older: dict, newer: dict) -> List[str]:
     return sorted(both or (older["markets"] | newer["markets"]), key=order)
 
 
-def pick_market(gen_o, vars_o, gen_n, vars_n, offers) -> Optional[str]:
+def pick_market(gen_o, vars_o, gen_n, vars_n, offers, match=False) -> Optional[str]:
     """US when both sides have US offerings; else the market with most comparable facts
-    (ties by MARKET_PREFERENCE); None when neither side has any offering."""
+    (ties by MARKET_PREFERENCE); None when neither side has any offering. `match` as in diff()."""
     so, sn = side(gen_o, vars_o, offers, None), side(gen_n, vars_n, offers, None)
     if "US" in so["markets"] and "US" in sn["markets"]:
         return "US"
     best, best_n = None, -1
     for mk in candidate_markets(so, sn):  # already in preference order: first max wins ties
-        n = comparable_facts(diff(side(gen_o, vars_o, offers, mk), side(gen_n, vars_n, offers, mk), mk))
+        n = comparable_facts(diff(side(gen_o, vars_o, offers, mk), side(gen_n, vars_n, offers, mk), mk,
+                                  match=match))
         if n > best_n:
             best, best_n = mk, n
     return best
@@ -535,8 +657,13 @@ def row_qualifier(row, market) -> str:
 
 
 def row_label(row, market) -> str:
-    """'Entry price (US, MSRP excluding destination)'."""
+    """'Entry price (US, MSRP excluding destination)'; a row compared between matched trims:
+    'Quickest 0–60 mph (Performance)', 'Entry price (Performance; US, MSRP excluding destination)'."""
     q = row_qualifier(row, market)
+    mt = row.get("matched_trims")
+    if mt:
+        base = NUMBER_ROW[row["key"]][1]
+        return "%s (%s; %s)" % (base, mt["name"], q) if q else "%s (%s)" % (base, mt["name"])
     return "%s (%s)" % (row["label"], q) if q else row["label"]
 
 
@@ -553,6 +680,7 @@ def delta_text(row) -> str:
 
 def row_text(row, labels, market, trim=False) -> str:
     O, N = labels
+    trim = trim or bool(row.get("matched_trims"))   # the label already names the trim
 
     def provenance(r, s):
         return _provenance(r, s, trim)
@@ -569,6 +697,11 @@ def row_text(row, labels, market, trim=False) -> str:
         return "%s: %s%s in the %s; %s%s in the %s. Not compared: %s." % (
             head, fmt_value(row, o), provenance(row, o), O, fmt_value(row, n), provenance(row, n), N,
             row["change"]["reason"])
+    if st == PARTIAL:
+        txt = "%s: the %s on file is %s%s in the %s and %s%s in the %s. %s" % (
+            head, row["change"]["extreme"], fmt_value(row, o), provenance(row, o), O, fmt_value(row, n),
+            provenance(row, n), N, partial_reason(row, labels))
+        return txt + (" " + BATTERY_UNKNOWN if row["change"].get("basis_unknown") else "")
     if st == "unchanged":
         if row["kind"] == "number":
             txt = "%s: %s in both the %s%s and the %s%s." % (
@@ -589,13 +722,16 @@ def row_text(row, labels, market, trim=False) -> str:
 def _went(row) -> str:
     """'the longest EPA range went from 358 mi to 363 mi'."""
     o, n, key = row["older"], row["newer"], row["key"]
-    phrase = SUMMARY_PHRASE[key]
+    mt = row.get("matched_trims")
+    phrase = TRIM_PHRASE[key] if mt else SUMMARY_PHRASE[key]
     if key == "longest_range" and o.get("cycle"):
-        phrase = "longest %s range" % o["cycle"]
+        phrase = ("%s range" if mt else "longest %s range") % o["cycle"]
     if key == "entry_price" and o.get("basis"):
-        phrase = "entry price (%s)" % PRICE_BASIS_TEXT.get(o["basis"], o["basis"])
+        phrase = "%s (%s)" % ("price" if mt else "entry price", PRICE_BASIS_TEXT.get(o["basis"], o["basis"]))
     if key == "largest_battery" and o.get("basis"):
-        phrase = "largest battery (%s)" % o["basis"]
+        phrase = "%s (%s)" % ("battery" if mt else "largest battery", o["basis"])
+    if mt:
+        phrase += " of the %s" % mt["name"]
 
     def p(s):
         if key == "entry_price":
@@ -778,14 +914,14 @@ def pair_markets(cat, older, newer) -> List[str]:
 
 def default_market(cat, older, newer) -> Optional[str]:
     return pick_market(older, cat.variants_by_gen[older["id"]], newer, cat.variants_by_gen[newer["id"]],
-                       cat.offerings)
+                       cat.offerings, match=True)
 
 
 def pair_quality(cat, older, newer) -> dict:
     """{market, comparable_facts, indexable} for the default market (what crawlers see)."""
     mk = default_market(cat, older, newer)
     so, sn = pair_sides(cat, older, newer, mk)
-    n = comparable_facts(diff(so, sn, mk))
+    n = comparable_facts(diff(so, sn, mk, match=True))
     live = older.get("_status") != "cancelled" and newer.get("_status") != "cancelled"
     return {"market": mk, "comparable_facts": n, "indexable": bool(live and n >= MIN_COMPARABLE_FACTS)}
 
@@ -828,9 +964,11 @@ def changes_page(cat, m, older, newer, market: Optional[str] = None) -> dict:
     quality = pair_quality(cat, older, newer)
     mk = market or quality["market"]
     so, sn = pair_sides(cat, older, newer, mk)
-    rows = diff(so, sn, mk, mini=cat.variant_mini)
+    rows = diff(so, sn, mk, mini=cat.variant_mini, match=True)
     labels = gen_labels(older, newer)
     for r in rows:
+        if r["change"]["status"] == PARTIAL:
+            r["change"]["reason"] = partial_reason(r, labels)
         r["qualifier"] = row_qualifier(r, mk)
         r["text"] = row_text(r, labels, mk)
     relation = "refresh" if newer.get("kind") == "refresh" else "new_generation"
@@ -858,6 +996,8 @@ def changes_page(cat, m, older, newer, market: Optional[str] = None) -> dict:
         notes.append(PRICE_NOTE)
     if any((r.get(s) or {}).get("is_estimate") for r in rows for s in ("older", "newer")):
         notes.append(ESTIMATE_NOTE)
+    if recent_note_applies((so, sn), rows):
+        notes.append(RECENT_NOTE)
     path = pair_path(cat, m, older, newer)
     o_obj = dict(cat.gen_obj(older, with_variants=False), model_years=years_o, years_text=years_text(older))
     n_obj = dict(cat.gen_obj(newer, with_variants=False), model_years=years_n, years_text=years_text(newer))
@@ -886,3 +1026,73 @@ def changes_page(cat, m, older, newer, market: Optional[str] = None) -> dict:
                             *[v.get("sources") for v in so["live"] + sn["live"]]),
         "updated_at": _iso(pair_updated(cat, older, newer)),
     }
+
+
+# ---------------------------------------------------------------- index (GET /catalog/changes)
+
+TOP_ROWS = 3
+
+
+def _index_item(cat, m, older, newer) -> dict:
+    """One what-changed pair for the index, from the same page data crawlers see (default market)."""
+    page = changes_page(cat, m, older, newer)
+    make = cat.makes[m["make_id"]]
+    top = []
+    picked = top_changes(page["rows"], TOP_ROWS)
+    # fewer than three changes: fill with comparable rows that stayed the same (status says so)
+    picked += [r for r in page["rows"] if is_comparable(r) and r["change"]["status"] == "unchanged"][:TOP_ROWS - len(picked)]
+    for r in picked:
+        top.append({"key": r["key"], "label": r["label"], "qualifier": r["qualifier"],
+                    "status": r["change"]["status"],
+                    "older": {"value": r["older"]["value"], "unit": r["older"]["unit"],
+                              "model_year": r["older"]["model_year"], "variant": r["older"]["variant"]},
+                    "newer": {"value": r["newer"]["value"], "unit": r["newer"]["unit"],
+                              "model_year": r["newer"]["model_year"], "variant": r["newer"]["variant"]},
+                    "delta": r["change"]["delta"], "unit": r["change"]["unit"], "text": r["text"]})
+    return {
+        "path": page["path"],
+        "indexable": page["indexable"],
+        "make": page["make"],
+        "model": {"slug": m["slug"], "name": m["name"], "path": cat.model_path(m), "status": m["_status"]},
+        "display_name": display_name(make.get("catalog_name"), m["name"]),
+        "relation": page["relation"],
+        "older": {"slug": older["slug"], "name": older["name"], "years_text": years_text(older),
+                  "start_year": older["start_year"]},
+        "newer": {"slug": newer["slug"], "name": newer["name"], "years_text": years_text(newer),
+                  "start_year": newer["start_year"], "status": newer["_status"],
+                  "image": cat.primary_image(newer["id"]), "description": newer.get("description")},
+        "market": page["market"],
+        "comparable_facts": page["quality"]["comparable_facts"],
+        "top_rows": top,
+        "summary": page["summary"],
+        "updated_at": page["updated_at"],
+    }
+
+
+def index(cat) -> List[dict]:
+    """Every adjacent pair of every model, newest newer-version first, then most comparable facts, then path.
+    Memoised on the cached catalog."""
+    memo = getattr(cat, "derived", None)
+    if memo is not None and "changes_index" in memo:
+        return memo["changes_index"]
+    out = []
+    for m in cat.models.values():
+        for older, newer in adjacent_pairs(cat.gens_by_model[m["id"]]):
+            out.append(_index_item(cat, m, older, newer))
+    out.sort(key=lambda i: (-(i["newer"]["start_year"] or 0), -i["comparable_facts"], i["path"]))
+    if memo is not None:
+        memo["changes_index"] = out
+    return out
+
+
+def index_response(cat, market: Optional[str] = None, limit: Optional[int] = None,
+                   indexable: Optional[bool] = True) -> dict:
+    """GET /catalog/changes: `indexable` true (default) or false filters, None keeps both; `market` keeps pairs
+    whose default market is that market."""
+    items = index(cat)
+    if indexable is not None:
+        items = [i for i in items if i["indexable"] == indexable]
+    if market:
+        items = [i for i in items if i["market"] == market]
+    return {"market": market, "indexable": indexable, "count": len(items),
+            "items": items[:limit] if limit else items}
